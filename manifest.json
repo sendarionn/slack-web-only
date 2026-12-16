@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "Slack Web Only Fast",
-  "version": "0.4.1",
+  "name": "Slack Web Only",
+  "version": "0.5.1",
   "description": "Slack共有URLを初回から無操作でWeb版Slackへ自動転送します。",
   "permissions": [
     "storage",
     "tabs",
-    "webNavigation"
+    "webNavigation",
+    "scripting"
   ],
   "host_permissions": [
     "https://*.slack.com/*",
@@ -14,5 +15,17 @@
   ],
   "background": {
     "service_worker": "background.js"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*.slack.com/*"],
+      "exclude_matches": [
+        "https://app.slack.com/*",
+        "https://www.slack.com/*"
+      ],
+      "js": ["open-in-browser.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
 }

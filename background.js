@@ -2,6 +2,7 @@
 
 const KEY_MAP = "workspaceMap";
 const KEY_PENDING = "pendingByTab";
+const launchTabs = new Set();
 
 function isWorkspaceHost(host) {
   host = host.toLowerCase();
@@ -50,15 +51,28 @@ function parseTeamId(urlString) {
 }
 
 function directUrl(teamId, target) {
-  const base =
+  return (
     `https://app.slack.com/client/${encodeURIComponent(teamId)}/` +
-    `${encodeURIComponent(target.channel)}`;
+    `${encodeURIComponent(target.channel)}${target.search}`
+  );
+}
 
-  if (target.messageTs) {
-    const rootTs = target.threadTs || target.messageTs;
-    return `${base}/thread/${encodeURIComponent(target.channel)}-${rootTs}${target.search}`;
+// Slack's own launch page (https://<workspace>.slack.com/?redir=...) is the
+// only flow that reliably opens a specific message or thread in the web
+// client. It keeps the permalink in `redir` plus `name`/`perma`, which the
+// direct Web Slack route lacks. The content script then follows the page's
+// "open this link in your browser" link for the user.
+function launchUrl(target) {
+  const digits = target.messageTs ? target.messageTs.replace(".", "") : null;
+  const path = `/archives/${target.channel}` + (digits ? `/p${digits}` : "");
+  const params = new URLSearchParams(target.search);
+  if (target.threadTs) {
+    params.set("thread_ts", target.threadTs);
+    params.set("cid", target.channel);
   }
-  return `${base}${target.search}`;
+  params.set("name", target.channel);
+  if (digits) params.set("perma", digits);
+  return `https://${target.host}/?redir=${encodeURIComponent(`${path}?${params}`)}`;
 }
 
 async function getState() {
@@ -82,6 +96,17 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
 
   const target = parseTarget(details.url);
   if (!target) return;
+
+  // Message and thread links go through Slack's launch page instead of the
+  // direct app route, which reopens whatever thread was last on screen.
+  if (target.messageTs) {
+    const dest = launchUrl(target);
+    if (dest !== details.url) {
+      launchTabs.add(details.tabId);
+      await chrome.tabs.update(details.tabId, { url: dest });
+    }
+    return;
+  }
 
   const { map, pending } = await getState();
 
@@ -131,10 +156,33 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
 
 // Prevent stale pending entries from surviving closed tabs.
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  launchTabs.delete(tabId);
   const { map, pending } = await getState();
   const key = String(tabId);
   if (pending[key]) {
     delete pending[key];
     await saveState(map, pending);
+  }
+});
+
+// Slack's launch page is rendered by script, so the declarative content
+// script can miss it (for example when it is added after the document
+// loaded). Re-inject the same file once the launch page completes.
+chrome.webNavigation.onCompleted.addListener(async (details) => {
+  if (details.frameId !== 0) return;
+  if (!launchTabs.has(details.tabId)) return;
+  launchTabs.delete(details.tabId);
+
+  let url;
+  try { url = new URL(details.url); } catch { return; }
+  if (!url.searchParams.has("redir")) return;
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: details.tabId, allFrames: true },
+      files: ["open-in-browser.js"]
+    });
+  } catch {
+    // The frame may already be gone; the content script covers the common case.
   }
 });
