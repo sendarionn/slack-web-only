@@ -1,35 +1,83 @@
 "use strict";
 
-// Slack's launch page (https://<workspace>.slack.com/?redir=...) hands a
-// shared message link to the web client only when "open this link in your
-// browser" is chosen. That click is the one flow that opens the exact
-// message or thread, so this script performs it automatically.
+// Slack's launch page hands a shared message link to the web client only when
+// "open this link in your browser" is chosen. That click is the one flow that
+// opens the exact message or thread, so this script performs it automatically.
+//
+// Observed launch page markup (ja-JP, logged in):
+//   <div class="p-ssb_redirect" data-qa="ssb_redirect_loading_page">
+//     <p data-qa="loading_messages">…
+//       <a target="_blank" href="/get">(download the desktop app)</a>
+//       <a target="_self" href="/messages/C…/p…?thread_ts=…">(open in browser)</a>
+//     </p>
+//   </div>
+// The link is found by its destination, not its label, so the display
+// language does not matter. The label is only a fallback.
 (() => {
   const host = location.hostname.toLowerCase();
   if (!host.endsWith(".slack.com") || host === "app.slack.com") return;
   if (host === "www.slack.com") return;
 
-  // Guard against bouncing straight back to this page, while still letting a
-  // later visit to the same link work.
-  const handledKey = "slackWebOnly:openedAt";
-  const handledAt = Number(sessionStorage.getItem(handledKey) || 0);
-  if (Date.now() - handledAt < 10000) return;
+  // The manifest content script and the re-injection from background.js share
+  // this isolated world; run only once per document.
+  if (globalThis.__slackWebOnlyStarted) return;
+  globalThis.__slackWebOnlyStarted = true;
 
+  const PAGE = '[data-qa="ssb_redirect_loading_page"]';
   const BROWSER_TEXT = /open (this link )?in (your )?browser|ブラウザで開く/i;
-  const CLICKABLE = "button, [role=button], [role=link]";
+  const CLICKABLE = "a[href], button, [role=button], [role=link]";
   const launched = new URLSearchParams(location.search).has("redir");
 
-  function clickableAncestor(start) {
-    for (let el = start; el && el !== document.body; el = el.parentElement) {
-      if (el.matches("a[href]") || el.matches(CLICKABLE)) return el;
+  // Guard against bouncing straight back to the same link, while still letting
+  // a different shared link (or a later visit) work.
+  const handledKey = "slackWebOnly:handled";
+
+  function recentlyHandled(key) {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(handledKey) || "null");
+      return !!saved && saved.key === key && Date.now() - saved.at < 10000;
+    } catch {
+      return false;
+    }
+  }
+
+  function mark(key) {
+    sessionStorage.setItem(handledKey, JSON.stringify({ key, at: Date.now() }));
+  }
+
+  // Web Slack link on this workspace: /messages/<channel>[/p<ts>].
+  function messagesUrl(el) {
+    if (!el.matches("a[href]")) return null;
+    if ((el.getAttribute("target") || "").toLowerCase() === "_blank") return null;
+    let url;
+    try {
+      url = new URL(el.getAttribute("href"), location.href);
+    } catch {
+      return null;
+    }
+    if (url.protocol !== "https:" || url.hostname.toLowerCase() !== host) return null;
+    if (!/^\/messages\/[A-Z0-9]+(\/|$)/i.test(url.pathname)) return null;
+    return url.href;
+  }
+
+  function byDestination(root) {
+    for (const el of root.querySelectorAll("a[href]")) {
+      const href = messagesUrl(el);
+      if (href) return { el, href };
     }
     return null;
   }
 
-  function findBrowserTarget() {
-    if (!document.body) return null;
+  function clickableAncestor(start) {
+    for (let el = start; el && el !== document.body; el = el.parentElement) {
+      if (el.matches(CLICKABLE)) return el;
+    }
+    return null;
+  }
 
-    // Fast path: the label is a single text node inside the link.
+  // Fallback for markup changes: find the label, but never act on download or
+  // app-launch links.
+  function byText() {
     const walker = document.createTreeWalker(
       document.body,
       NodeFilter.SHOW_TEXT,
@@ -37,68 +85,53 @@
     );
     let node;
     while ((node = walker.nextNode())) {
-      if (BROWSER_TEXT.test(node.nodeValue || "")) {
-        return clickableAncestor(node.parentElement) || node.parentElement;
-      }
+      if (!BROWSER_TEXT.test(node.nodeValue || "")) continue;
+      const found = usable(clickableAncestor(node.parentElement));
+      if (found) return found;
     }
 
-    // The label may be split across text nodes; check leaf elements instead.
-    for (const el of document.querySelectorAll("a, button, span, div, p")) {
-      if (el.children && el.children.length) continue;
+    // The label may be split across text nodes.
+    for (const el of document.querySelectorAll(CLICKABLE)) {
       const text = (el.textContent || "").trim();
-      if (text && text.length <= 120 && BROWSER_TEXT.test(text)) {
-        return clickableAncestor(el) || el;
-      }
-    }
-
-    return null;
-  }
-
-  function appClientHref() {
-    for (const anchor of document.querySelectorAll("a[href]")) {
-      let url;
-      try {
-        url = new URL(anchor.getAttribute("href"), location.href);
-      } catch {
-        continue;
-      }
-      if (
-        url.hostname === "app.slack.com" &&
-        (url.pathname.startsWith("/client/") ||
-          url.pathname.startsWith("/archives/"))
-      ) {
-        return url.href;
-      }
+      if (!text || text.length > 120 || !BROWSER_TEXT.test(text)) continue;
+      const found = usable(el);
+      if (found) return found;
     }
     return null;
   }
 
-  function mark() {
-    sessionStorage.setItem(handledKey, String(Date.now()));
+  function usable(el) {
+    if (!el) return null;
+    if (!el.matches("a[href]")) return { el, href: null };
+    const href = messagesUrl(el);
+    return href ? { el, href } : null;
   }
+
+  function findTarget() {
+    if (!document.body) return null;
+    const page = document.querySelector(PAGE);
+    if (!page && !launched) return null; // Not the launch page.
+    return (page && byDestination(page)) || byText();
+  }
+
+  let leaving = false;
+  addEventListener("beforeunload", () => { leaving = true; });
 
   function openInBrowser() {
-    const target = findBrowserTarget();
+    const target = findTarget();
+    if (!target) return false;
 
-    if (target) {
-      mark();
-      const before = location.href;
-      target.click();
-      // Some links are JS-driven and ignore synthetic clicks; use the Web
-      // Slack link directly if nothing happened.
+    const key = target.href || location.href;
+    if (recentlyHandled(key)) return true;
+    mark(key);
+
+    // Click first so Slack's own handler runs, as with a manual click.
+    target.el.click();
+    if (target.href) {
       setTimeout(() => {
-        if (location.href !== before) return;
-        const href = appClientHref();
-        if (href) location.replace(href);
-      }, 300);
-      return true;
+        if (!leaving) location.assign(target.href);
+      }, 1000);
     }
-
-    if (!launched) return false;
-    const href = appClientHref();
-    if (!href) return false;
-    mark();
-    location.replace(href);
     return true;
   }
 
