@@ -1,6 +1,6 @@
 # Slack Web Only v0.5.2
 
-Slackの共有URLを、初回から操作なしでWeb版Slackへ転送するChrome拡張機能
+Slackの共有URLを、初回から操作なしでWeb版Slackへ転送するChrome拡張機能。
 
 ## 初回の動作
 
@@ -59,8 +59,8 @@ example.slack.com -> T1234567890
 5. 「パッケージ化されていない拡張機能を読み込む」
 6. このリポジトリのフォルダを指定
 
-更新後は chrome://extensions/ で再読み込みボタンを押します
-再読み込みしないと、古い版のまま動作します
+更新後は chrome://extensions/ で再読み込みボタンを押します。
+再読み込みしないと、古い版のまま動作します。
 
 ## 前提
 
