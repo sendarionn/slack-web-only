@@ -1,6 +1,6 @@
 # Slack Web Only v0.5.2
 
-初回の手動操作を不要にした版です。
+Slackの共有URLを、初回から操作なしでWeb版Slackへ転送するChrome拡張機能
 
 ## 初回の動作
 
